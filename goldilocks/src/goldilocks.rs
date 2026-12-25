@@ -867,17 +867,51 @@ impl Sum for Goldilocks {
 #[inline]
 pub(crate) fn reduce128(x: u128) -> Goldilocks {
     let (x_lo, x_hi) = split(x); // This is a no-op
-    let x_hi_hi = x_hi >> 32;
-    let x_hi_lo = x_hi & Goldilocks::NEG_ORDER;
-
-    let (mut t0, borrow) = x_lo.overflowing_sub(x_hi_hi);
-    if borrow {
-        branch_hint(); // A borrow is exceedingly rare. It is faster to branch.
-        t0 -= Goldilocks::NEG_ORDER; // Cannot underflow.
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Z3-formally-verified (`UNSAT` over all 2^128 inputs) branchless, multiply-free,
+        // `lo`-independent reduction: computes `(hi_lo << 32) - hi_hi` before touching `lo`,
+        // using 32-bit zero-extending `sbb` on already-ready dead registers to materialize
+        // `NEG_ORDER = 0xFFFF_FFFF` on borrow/carry with no false dependencies.
+        let out: u64;
+        unsafe {
+            core::arch::asm!(
+                "mov {hhi}, {hi}",
+                "shr {hhi}, 32",
+                "mov {sh}, {hi}",
+                "shl {sh}, 32",
+                "mov {hlo:e}, {hi:e}",
+                "sub {sh}, {hhi}",
+                "sbb {hhi:e}, {hhi:e}",
+                "or {hlo}, {hhi}",
+                "add {lo}, {sh}",
+                "sbb {sh:e}, {sh:e}",
+                "sub {lo}, {hlo}",
+                "add {lo}, {sh}",
+                lo = inout(reg) x_lo => out,
+                hi = in(reg) x_hi,
+                hhi = out(reg) _,
+                sh = out(reg) _,
+                hlo = out(reg) _,
+                options(pure, nomem, nostack),
+            );
+        }
+        Goldilocks::new(out)
     }
-    let t1 = x_hi_lo * Goldilocks::NEG_ORDER;
-    let t2 = unsafe { add_no_canonicalize_trashing_input(t0, t1) };
-    Goldilocks::new(t2)
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let x_hi_hi = x_hi >> 32;
+        let x_hi_lo = x_hi & Goldilocks::NEG_ORDER;
+
+        let (mut t0, borrow) = x_lo.overflowing_sub(x_hi_hi);
+        if borrow {
+            branch_hint(); // A borrow is exceedingly rare. It is faster to branch.
+            t0 -= Goldilocks::NEG_ORDER; // Cannot underflow.
+        }
+        let t1 = x_hi_lo * Goldilocks::NEG_ORDER;
+        let t2 = unsafe { add_no_canonicalize_trashing_input(t0, t1) };
+        Goldilocks::new(t2)
+    }
 }
 
 #[inline]
@@ -886,40 +920,7 @@ const fn split(x: u128) -> (u64, u64) {
     (x as u64, (x >> 64) as u64)
 }
 
-/// Fast addition modulo ORDER for x86-64.
-/// This function is marked unsafe for the following reasons:
-///   - It is only correct if x + y < 2**64 + ORDER = 0x1ffffffff00000001.
-///   - It is only faster in some circumstances. In particular, on x86 it overwrites both inputs in
-///     the registers, so its use is not recommended when either input will be used again.
-#[inline(always)]
-#[cfg(target_arch = "x86_64")]
-unsafe fn add_no_canonicalize_trashing_input(x: u64, y: u64) -> u64 {
-    unsafe {
-        let res_wrapped: u64;
-        let adjustment: u64;
-        core::arch::asm!(
-            "add {0}, {1}",
-            // Trick. The carry flag is set iff the addition overflowed.
-            // sbb x, y does x := x - y - CF. In our case, x and y are both {1:e}, so it simply does
-            // {1:e} := 0xffffffff on overflow and {1:e} := 0 otherwise. {1:e} is the low 32 bits of
-            // {1}; the high 32-bits are zeroed on write. In the end, we end up with 0xffffffff in {1}
-            // on overflow; this happens be NEG_ORDER.
-            // Note that the CPU does not realize that the result of sbb x, x does not actually depend
-            // on x. We must write the result to a register that we know to be ready. We have a
-            // dependency on {1} anyway, so let's use it.
-            "sbb {1:e}, {1:e}",
-            inlateout(reg) x => res_wrapped,
-            inlateout(reg) y => adjustment,
-            options(pure, nomem, nostack),
-        );
-        assert_unchecked(x != 0 || (res_wrapped == y && adjustment == 0));
-        assert_unchecked(y != 0 || (res_wrapped == x && adjustment == 0));
-        // Add NEG_ORDER == subtract ORDER.
-        // Cannot overflow unless the assumption if x + y < 2**64 + ORDER is incorrect.
-        res_wrapped + adjustment
-    }
-}
-
+/// Fast addition modulo ORDER for non-x86-64 targets (x86-64 uses the fused `reduce128` asm above).
 #[inline(always)]
 #[cfg(not(target_arch = "x86_64"))]
 unsafe fn add_no_canonicalize_trashing_input(x: u64, y: u64) -> u64 {
