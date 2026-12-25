@@ -1,0 +1,59 @@
+name: Verify Goldilocks PR #2618 (CI + Criterion Bench)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci-verify-goldilocks
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  verify_and_bench:
+    name: fmt + clippy + test + Criterion A/B bench
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 10
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+
+      - name: Print runner CPU info
+        run: lscpu | grep -E "Model name|Flags|Architecture|CPU\(s\):" || true
+
+      - name: Check rustfmt (nightly)
+        run: cargo +nightly fmt --all -- --check
+
+      - name: Clippy (scalar + AVX2)
+        run: |
+          cargo +stable clippy -p p3-goldilocks --no-deps --all-targets -- -D warnings
+          RUSTFLAGS="-C target-feature=+avx2" cargo +stable clippy -p p3-goldilocks --no-deps --all-targets -- -D warnings
+
+      - name: Unit tests (scalar + AVX2)
+        run: |
+          cargo +stable test -p p3-goldilocks
+          RUSTFLAGS="-C target-feature=+avx2" cargo +stable test -p p3-goldilocks
+
+      - name: Criterion A/B Benchmark (main vs PR #2618, mul latency & throughput)
+        run: |
+          set -e
+          PR_SHA=$(git rev-parse HEAD~1)
+          BASE_SHA=$(git rev-parse HEAD~2)
+          echo "=== Baseline (main): $BASE_SHA ==="
+          echo "=== Candidate (PR):  $PR_SHA ==="
+
+          git checkout "$BASE_SHA"
+          RUSTFLAGS="-C target-cpu=native -C target-feature=+avx2,-avx512f" cargo +stable bench -p p3-goldilocks --bench bench_field -- "mul-(latency|throughput)" --save-baseline main_base --measurement-time 3 --warm-up-time 1
+
+          git checkout "$PR_SHA"
+          RUSTFLAGS="-C target-cpu=native -C target-feature=+avx2,-avx512f" cargo +stable bench -p p3-goldilocks --bench bench_field -- "mul-(latency|throughput)" --baseline main_base --measurement-time 3 --warm-up-time 1
